@@ -13,7 +13,7 @@ import json
 import re
 import sys
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 # Placeholder fragments (case-insensitive substring match against the value).
 _PLACEHOLDER_RE = re.compile(
@@ -47,25 +47,62 @@ def strip_inline_comment(value: str) -> str:
     return value
 
 
-def parse_dotenv(text: str) -> dict:
-    """Parse KEY=value pairs. Returns dict of KEY -> raw value (unquoted)."""
+def parse_dotenv_detailed(text: str) -> tuple:
+    """Parse values and report duplicated keys in first-duplicate order."""
     result = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
+    duplicates = []
+    seen_duplicates = set()
+    lines = iter(text.removeprefix("\ufeff").splitlines(keepends=True))
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n").lstrip()
         if not line or line.startswith("#"):
             continue
-        # Inline comment support: strip trailing ' # ...' outside quotes.
-        if line.startswith("export "):
-            line = line[len("export "):].lstrip()
+        line = re.sub(r"^export\s+", "", line)
         if "=" not in line:
             continue
         key, _, value = line.partition("=")
         key = key.strip()
         if not key or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
             continue
-        value = strip_quotes(strip_inline_comment(value.strip()).strip())
+        value = value.lstrip()
+        if value.startswith(("'", '"')):
+            quote = value[0]
+            # Find the closing quote, ignoring escaped quotes in double quotes.
+            pos = 1
+            while True:
+                if pos >= len(value):
+                    try:
+                        value += "\n" + next(lines).rstrip("\r\n")
+                    except StopIteration:
+                        value = value[1:]
+                        break
+                    continue
+                if quote == '"' and value[pos] == "\\" and pos + 1 < len(value):
+                    pos += 2
+                    continue
+                if value[pos] == quote:
+                    trailing = strip_inline_comment(value[pos + 1:].strip()).strip()
+                    if not trailing:
+                        value = value[1:pos]
+                    else:
+                        value = strip_quotes(strip_inline_comment(value).strip())
+                    break
+                pos += 1
+            if quote == '"':
+                escapes = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
+                value = re.sub(r"\\([nrt\\\"'])", lambda m: escapes[m.group(1)], value)
+        else:
+            value = strip_quotes(strip_inline_comment(value).strip())
+        if key in result and key not in seen_duplicates:
+            duplicates.append(key)
+            seen_duplicates.add(key)
         result[key] = value
-    return result
+    return result, duplicates
+
+
+def parse_dotenv(text: str) -> dict:
+    """Parse KEY=value pairs. Returns dict of KEY -> raw value (unquoted)."""
+    return parse_dotenv_detailed(text)[0]
 
 
 def is_placeholder(value: str) -> bool:
@@ -77,13 +114,13 @@ def is_placeholder(value: str) -> bool:
     return bool(_PLACEHOLDER_RE.search(v))
 
 
-def diff(env: dict, example: dict) -> list:
+def diff(env: dict, example: dict, env_duplicates=(), example_duplicates=()) -> list:
     findings = []
     for key in sorted(example):
         if key not in env:
             findings.append({"level": "error", "code": "missing", "key": key,
                              "message": f"missing key: {key} is in the example but not in .env"})
-        elif env[key] == "":
+        elif env[key] == "" and example[key] != "":
             findings.append({"level": "warning", "code": "empty", "key": key,
                              "message": f"empty value: {key} is present but has no value"})
         elif is_placeholder(env[key]):
@@ -94,6 +131,11 @@ def diff(env: dict, example: dict) -> list:
         if key not in example:
             findings.append({"level": "warning", "code": "extra", "key": key,
                              "message": f"extra key: {key} is in .env but not in the example"})
+    for duplicates, filename in ((env_duplicates, ".env"),
+                                 (example_duplicates, ".env.example")):
+        for key in duplicates:
+            findings.append({"level": "warning", "code": "duplicate", "key": key,
+                             "message": f"duplicate key: {key} appears more than once in {filename}"})
     return findings
 
 
@@ -144,9 +186,9 @@ def main(argv=None) -> int:
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
 
-    env = parse_dotenv(read_source(args.env_file, ".env"))
-    example = parse_dotenv(read_source(args.example_file, ".env.example"))
-    findings = diff(env, example)
+    env, env_duplicates = parse_dotenv_detailed(read_source(args.env_file, ".env"))
+    example, example_duplicates = parse_dotenv_detailed(read_source(args.example_file, ".env.example"))
+    findings = diff(env, example, env_duplicates, example_duplicates)
 
     if args.json:
         print(json.dumps(findings, indent=2))
