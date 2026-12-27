@@ -10,7 +10,7 @@ from pathlib import Path
 CLI = Path(__file__).resolve().parent.parent / "dotenv_diff.py"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from dotenv_diff import parse_dotenv  # noqa: E402
+from dotenv_diff import diff, parse_dotenv, parse_dotenv_detailed  # noqa: E402
 
 
 def run_cli(*args, stdin=None):
@@ -88,7 +88,7 @@ class TestDotenvDiff(unittest.TestCase):
 
     def test_extra_and_empty_warnings(self):
         env = CLEAN_ENV + "LEGACY_FAKE_KEY=yes\nDEBUG2_UNUSED=x\nEMPTY_FAKE=\n"
-        example = EXAMPLE + "DEBUG2_UNUSED=x\nEMPTY_FAKE=\n"
+        example = EXAMPLE + "DEBUG2_UNUSED=x\nEMPTY_FAKE=required\n"
         with TempFixture(env, example) as (env_p, ex_p):
             proc = run_cli(env_p, ex_p)
         self.assertEqual(proc.returncode, 0)  # warnings only -> exit 0
@@ -139,6 +139,59 @@ export DEBUG=false
             proc = run_cli("-", ex_p, stdin=env)
         self.assertEqual(proc.returncode, 1)  # missing keys via stdin
         self.assertIn("STRIPE_WEBHOOK_SECRET", proc.stdout)
+
+    def test_bom_and_export_tab(self):
+        self.assertEqual(parse_dotenv("\ufeffFIRST=one\nexport\tSECOND=two\n"),
+                         {"FIRST": "one", "SECOND": "two"})
+        with TempFixture("\ufeffFIRST=one\n", "FIRST=one\n") as (env, example):
+            self.assertEqual(run_cli(env, example).returncode, 0)
+
+    def test_multiline_quotes_and_following_key(self):
+        parsed = parse_dotenv("DOUBLE=\"line1\nline2\"\nNEXT=value\nSINGLE='first\nsecond'\n")
+        self.assertEqual(parsed, {"DOUBLE": "line1\nline2", "NEXT": "value",
+                                  "SINGLE": "first\nsecond"})
+
+    def test_unterminated_quote(self):
+        self.assertEqual(parse_dotenv('KEY="first\nsecond'), {"KEY": "first\nsecond"})
+        self.assertEqual(parse_dotenv("KEY='first\nsecond"), {"KEY": "first\nsecond"})
+
+    def test_quoted_escapes(self):
+        text = r'''DOUBLE="a\nb\rc\td\\e\"f\'g\d\s"''' + "\n" + r"SINGLE='a\nb\\c'"
+        parsed = parse_dotenv(text)
+        self.assertEqual(parsed["DOUBLE"], "a\nb\rc\td\\e\"f'g\\d\\s")
+        self.assertEqual(parsed["SINGLE"], r"a\nb\\c")
+
+    def test_duplicate_detection_and_diff(self):
+        values, duplicates = parse_dotenv_detailed("A=1\nB=1\nB=2\nA=2\nB=3\n")
+        self.assertEqual(values, {"A": "2", "B": "3"})
+        self.assertEqual(duplicates, ["B", "A"])
+        findings = diff(values, values, duplicates, ("A",))
+        self.assertEqual([f["key"] for f in findings], ["B", "A", "A"])
+        self.assertTrue(all(f["code"] == "duplicate" for f in findings))
+        self.assertIn(".env.example", findings[-1]["message"])
+        self.assertIn(".env", findings[0]["message"])
+        self.assertIsInstance(parse_dotenv("A=1"), dict)
+
+    def test_duplicate_cli_json_and_strict(self):
+        with TempFixture("A=1\nA=2\n", "A=2\nA=2\n") as (env, example):
+            normal = run_cli("--json", env, example)
+            strict = run_cli("--strict", env, example)
+        self.assertEqual(normal.returncode, 0)
+        findings = json.loads(normal.stdout)
+        self.assertEqual([f["code"] for f in findings], ["duplicate", "duplicate"])
+        self.assertIn(".env.example", findings[1]["message"])
+        self.assertEqual(strict.returncode, 1)
+        self.assertIn("[duplicate] A", strict.stdout)
+
+    def test_optional_empty_and_required_empty(self):
+        with TempFixture("OPTIONAL=\n", "OPTIONAL=\n") as (env, example):
+            clean = run_cli("--strict", env, example)
+        self.assertEqual(clean.returncode, 0)
+        self.assertIn("clean", clean.stdout)
+        with TempFixture("REQUIRED=\n", "REQUIRED=value\n") as (env, example):
+            warning = run_cli("--strict", env, example)
+        self.assertEqual(warning.returncode, 1)
+        self.assertIn("[empty] REQUIRED", warning.stdout)
 
 
 if __name__ == "__main__":
